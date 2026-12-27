@@ -1,0 +1,378 @@
+package tidal version "0.1.0"
+module cli.cli_pkg
+
+import package std module path
+import module cli.cli_args as a
+import module support.diag
+import module support.json
+import module pkg.manifest
+import module pkg.manifest_edit as edit
+import module pkg.paths
+import module pkg.resolved_graph as rg
+import module pkg.semver
+import module pkg.workspace as ws_util
+import module host.git_transport as git
+import module host.keelc_runner as runner
+import module host.pkg_cache as cache
+import module host.pkg_manager as pm
+
+pub fn resolve_project(project: Option[String]) -> Result[String, String] / IO {
+  let p = match project {
+    .Some(dir) => dir,
+    .None => match a.report(ws_util.discover_workspace(io.current_dir()?))? {
+      .Some(dir) => dir,
+      .None => return .Err("no keel.toml found in the current directory or any parent (run 'tidal init' or pass --project PATH)")
+    }
+  }
+  a.report(pm.resolve_workspace_root(p))
+}
+
+pub fn lock_action(ws: String, offline: Bool, fetch: Bool, update: Bool, unlock: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let policy = git.default_policy(a.allow_local_git(), offline)
+  let root = a.report(cache.resolve_cache_root())?
+  if fetch {
+    let lock = a.report(pm.cmd_fetch(policy, root, ws))?
+    return io.println("fetched ${lock.lk_packages.len} packages")
+  }
+  let lock = a.report(pm.cmd_lock_selective(unlock, policy, root, ws, update))?
+  let label = if unlock.len == 0 { "locked" } else { "updated" }
+  io.println("${label} ${lock.lk_packages.len} packages -> ${path.join(ws, "keel.lock")}")
+}
+
+fn edit_source(ws: String, o: a.Options) -> Result[(String, edit.DepEdit), String] / {IO, Mut} {
+  let f = o.flags
+  match f.get("--builtin") { .Some(b) => return .Ok((b, .EditBuiltin(b))), .None => unit }
+  match f.get("--path") {
+    .Some(p) => {
+      let (rel, dir) = pm.resolve_local_dep_fs(ws, io.current_dir()?, p)
+      let file = path.join(dir, "keel.toml")
+      if !a.file(file) { return .Err("cannot read dependency manifest: ${file}") }
+      return .Ok((a.load(dir)?.name, .EditPath(rel)))
+    },
+    .None => unit
+  }
+  let url = a.value(f.get("--git"), "")
+  let sub = a.value(f.get("--subdir"), ".")
+  let offline = f.contains("--offline")
+  let explicit = f.contains("--version") || f.contains("--tag") || f.contains("--branch") || f.contains("--rev")
+  if offline && !explicit {
+    return .Err("--offline requires an explicit git selector (--version/--tag/--branch/--rev); add cannot discover the default branch or latest release offline")
+  }
+  let mut inferred = ""
+  if !explicit || (o.pos.len == 0 && !f.contains("--as")) {
+    if offline { return .Err("--offline requires a package <name> (or --as ALIAS) when an explicit git selector is given") }
+    let detected = a.report(pm.detect_git_dep_selector(git.default_policy(a.allow_local_git(), false),
+      a.report(cache.resolve_cache_root())?, url, sub))?
+    if !explicit { return .Ok(detected) }
+    inferred = detected.0
+  }
+  .Ok((inferred, .EditGit(url, f.get("--rev"), f.get("--tag"), f.get("--branch"),
+      f.get("--version"), if sub == "." { .None } else { .Some(sub) })))
+}
+
+fn change_dep(args: List[String], add: Bool) -> Result[Unit, String] / {IO, Mut} {
+  let keys = if add {
+    ["--project", "--git", "--path", "--builtin", "--version", "--tag", "--branch", "--rev", "--subdir", "--as"]
+  } else { ["--project"] }
+  let o = a.parse(args, ["--dev", "--no-lock", "--offline"], keys, 1)?
+  let f = o.flags
+  let dev = f.contains("--dev")
+  if add && !f.contains("--git") && !f.contains("--path") && !f.contains("--builtin") {
+    return .Err("tidal add requires a dependency source (--git URL, --path DIR, or --builtin NAME)")
+  }
+  if !add && o.pos.len == 0 { return .Err("tidal remove requires a package name") }
+  let ws = resolve_project(f.get("--project"))?
+  let toml = path.join(ws, "keel.toml")
+  let contents = io.read_file(toml)?
+  if contents == "" { return .Err("cannot read keel.toml: ${toml}") }
+  let mut name = a.value(o.pos.get(0), "")
+  let next = if add {
+    let (inferred, spec) = edit_source(ws, o)?
+    name = ws_util.sanitize_pkg_ident(a.value(f.get("--as"), a.value(o.pos.get(0), inferred)))
+    edit.upsert_dep(contents, dev, name, spec)?
+  } else { edit.remove_dep(contents, dev, name)? }
+  a.report(cache.atomic_write_file(toml, next))?
+  if !f.contains("--no-lock") && (f.contains("--git") || a.file(path.join(ws, "keel.lock"))) {
+    lock_action(ws, f.contains("--offline"), false, false, [])?
+  }
+  if !add { return io.println("removed ${name}") }
+  let kind = if dev { "dev" } else { "runtime" }
+  io.println("added ${kind} dependency ${name}")
+}
+
+pub fn cmd_add(args: List[String]) -> Result[Unit, String] / {IO, Mut} = change_dep(args, true)
+pub fn cmd_remove(args: List[String]) -> Result[Unit, String] / {IO, Mut} = change_dep(args, false)
+
+fn sync(args: List[String], fetch: Bool) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--offline"], ["--project"], 0)?.flags
+  lock_action(resolve_project(f.get("--project"))?, f.contains("--offline"), fetch, false, [])
+}
+
+pub fn cmd_lock(args: List[String]) -> Result[Unit, String] / {IO, Mut} = sync(args, false)
+pub fn cmd_fetch(args: List[String]) -> Result[Unit, String] / {IO, Mut} = sync(args, true)
+
+pub fn cmd_update(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let o = a.parse(args, [], ["--project"], 1)?
+  lock_action(resolve_project(o.flags.get("--project"))?, false, false, o.pos.len == 0, o.pos)
+}
+
+pub fn cmd_deps(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, [], ["--project"], 0)?.flags
+  let ws = resolve_project(f.get("--project"))?
+  io.println(a.report(pm.render_deps_tree(a.allow_local_git(), cache.resolve_cache_root, ws))?)
+}
+
+pub fn cmd_metadata(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--locked", "--offline", "--frozen", "--no-dev"], ["--project", "--format-version"], 0)?.flags
+  match f.get("--format-version") {
+    .Some(v) if v != "1" => return .Err("unsupported --format-version '${v}' (expected 1)"),
+    _ => unit
+  }
+  let ws = resolve_project(f.get("--project"))?
+  let include_dev = !f.contains("--no-dev")
+  let g = a.report(pm.load_metadata_graph(include_dev, a.mode(f), a.allow_local_git(), cache.resolve_cache_root, ws))?
+  io.write_stdout_bytes(rg.to_json(g).bytes())
+}
+
+pub fn cmd_override(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let o = a.parse(args, [], ["--project", "--path"], 2)?
+  let ws = resolve_project(o.flags.get("--project"))?
+  if o.pos.len == 0 { return .Err("missing override subcommand (expected add, remove, list, or clear)") }
+  let sub = o.pos[0]
+  if (sub == "add" || sub == "remove") && o.pos.len < 2 { return .Err("override ${sub} requires a package name") }
+  let entries = match sub {
+    "add" => {
+      let p = match o.flags.get("--path") {
+        .Some(p) => p, .None => return .Err("override add requires --path DIR")
+      }
+      a.report(pm.override_add(ws, o.pos[1], p, a.allow_local_git(), cache.resolve_cache_root))?
+    },
+    "list" => a.report(pm.load_overrides(ws))?,
+    "clear" => { a.report(pm.override_clear(ws))?; return io.println("cleared overrides") },
+    "remove" => {
+      ignore(a.report(pm.override_remove(ws, o.pos[1]))?)
+      return io.println("removed override ${o.pos[1]}")
+    },
+    _ => return .Err("unknown override subcommand: ${sub}")
+  }
+  let mut i = 0
+  while i < entries.len {
+    io.println("${entries[i].ov_name} -> ${entries[i].ov_path}")?
+    i = i + 1
+  }
+  .Ok(unit)
+}
+
+fn release_item(label: String, ok: Bool, detail: String) -> Result[Int, String] / IO {
+  if ok { io.println("[OK] ${label}")?; return .Ok(0) }
+  io.println("[FAIL] ${label}\n       ${detail}")?
+  .Ok(1)
+}
+
+fn count_arr_field(obj: json.Json, key: String) -> Int / {} = match json.obj_get(obj, key) {
+  .Some(.Arr(xs)) => xs.len,
+  _ => 0
+}
+
+fn check_library_surface_via_keelc(ws: String, pkg_name: String, lib_mod: String, resolved: Option[rg.ResolvedGraph]) -> Result[Bool, String] / IO {
+  let (code, stdout, stderr) = runner.run_keelc_capture(ws, resolved, ["--dump-api-json", "--project", ws])?
+  if code != 0 {
+    let err = match stderr.to_string() { .Ok(s) => git.trim(s), .Err(_) => "keelc exited ${code}" }
+    return .Err(if err == "" { "keelc --dump-api-json exited ${code}" } else { err })
+  }
+  let raw = stdout.to_string()?
+  let doc = json.parse(raw)?
+  let mods = match json.obj_get(doc, "modules") {
+    .Some(.Arr(xs)) => xs,
+    _ => return .Err("keelc --dump-api-json missing modules")
+  }
+  let mut i = 0
+  while i < mods.len {
+    let m = mods[i]
+    let p_ok = match json.obj_str(m, "package") { .Some(p) => p == pkg_name, .None => false }
+    let mod_ok = match json.obj_str(m, "module") { .Some(mn) => mn == lib_mod, .None => false }
+    if p_ok && mod_ok {
+      let pub_api = match json.obj_get(m, "public_api") {
+        .Some(v) => v,
+        .None => return .Ok(false)
+      }
+      let total = count_arr_field(pub_api, "functions") + count_arr_field(pub_api, "consts") +
+        count_arr_field(pub_api, "nominals") + count_arr_field(pub_api, "interfaces") +
+        count_arr_field(pub_api, "witnesses") + count_arr_field(pub_api, "extensions") +
+        count_arr_field(pub_api, "submodules")
+      return .Ok(total > 0)
+    }
+    i = i + 1
+  }
+  .Ok(false)
+}
+
+pub fn cmd_release_check(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  let f = a.parse(args, ["--allow-dirty", "--no-test", "--offline"], ["--project", "--tag"], 0)?.flags
+  let ws = resolve_project(f.get("--project"))?
+  let m = a.load(ws)?
+  let local = a.allow_local_git()
+  let policy = git.default_policy(local, f.contains("--offline"))
+  let root = a.report(cache.resolve_cache_root())?
+  fn cache_root() -> Result[String, diag.Diag] / IO = .Ok(root)
+  let mut failures = 0
+  io.println("[OK] manifest parses cleanly")?
+  let version = semver.parse_version(m.version)
+  match version {
+    .Ok(_) => io.println("[OK] version ${m.version} is valid SemVer")?,
+    .Err(e) => failures = failures + release_item("version is valid SemVer", false, e)?
+  }
+  failures = failures + release_item("no active local overrides", a.report(pm.load_overrides(ws))?.len == 0,
+    "active .keel/overrides.toml entries are not allowed for release (E_RELEASE_CHECK)")?
+  let repo = a.report(ws_util.canonical_path(a.value(git.git_repo_root(policy, ws), ws)))?
+  let mut escapes = false
+  let mut floating = false
+  let deps = m.deps.entries()
+  let mut i = 0
+  while i < deps.len {
+    let dep = deps[i].1
+    i = i + 1
+    if dep.dev { continue }
+    match dep.source {
+      .Local(p) => {
+        let target = paths.canonical(paths.resolve(ws, p))
+        let b = target.bytes()
+        let n = repo.bytes().len
+        if target != repo && (b.len <= n || b[0..<n] != repo.bytes() || (b[n] != 47 && b[n] != 92)) { escapes = true }
+      },
+      .Git(g) => match g.selector { .GitBranch(_) => floating = true, _ => unit },
+      .Builtin(_) => unit
+    }
+  }
+  failures = failures + release_item("no runtime dependency uses a floating git branch", !floating,
+    "runtime [dependencies] may not use branch selectors for release (E_RELEASE_CHECK)")?
+  failures = failures + release_item("no runtime path dependency escapes the repository root", !escapes,
+    "runtime [dependencies] with path outside the repository root are disallowed (E_RELEASE_CHECK)")?
+  let locked = a.file(path.join(ws, "keel.lock"))
+  if locked || rg.manifest_has_git_deps(m) || rg.manifest_has_dev_git_deps(m) {
+    let label = "keel.lock is in sync with keel.toml"
+    match pm.load_resolved_graph_ex(true, .Locked, local, cache_root, ws) {
+      .Ok(.Some(_)) => io.println("[OK] ${label}")?,
+      .Ok(.None) => failures = failures + release_item(label, false, "keel.lock is stale (E_RELEASE_CHECK)")?,
+      .Err(d) => failures = failures + release_item(label, false, diag.format_diag(d))?
+    }
+  } else { io.println("[OK] no lockfile required (no git dependencies)")? }
+  let targets = a.report(ws_util.detect_targets(ws, m))?
+  let resolved: Option[rg.ResolvedGraph] = match pm.load_resolved_graph_ex(true, .Auto, local, cache_root, ws) {
+    .Ok(g) => g, .Err(_) => .None
+  }
+  if !targets.has_lib {
+    failures = failures + release_item("library surface", false, "package has no library target (src/lib.keel missing)")?
+  } else {
+    match check_library_surface_via_keelc(ws, m.name, m.lib.join("."), resolved) {
+      .Err(e) => failures = failures + release_item("library surface", false, e)?,
+      .Ok(has_pub) => {
+        failures = failures + release_item("library surface exposes at least one pub item", has_pub,
+          "root library module has no pub items (E_RELEASE_CHECK)")?
+        io.println("[OK] library checks and lowers cleanly")?
+      }
+    }
+  }
+  if f.contains("--no-test") { io.println("[OK] test suite (skipped with --no-test)")? }
+  else {
+    let test_graph: Result[Option[rg.ResolvedGraph], String] = if locked { a.report(pm.load_resolved_graph_ex(true, .Locked, local, cache_root, ws)) } else { .Ok(resolved) }
+    match test_graph {
+      .Err(e) => failures = failures + release_item("test suite", false, e)?,
+      .Ok(g) => {
+        match runner.run_keelc_inherit(ws, g, ["test", "--native", "-p", ws]) {
+          .Ok(n) => failures = failures + release_item("test suite", n == 0, "test runner exited ${n}")?,
+          .Err(e) => failures = failures + release_item("test suite", false, e)?
+        }
+      }
+    }
+  }
+  if f.contains("--allow-dirty") { io.println("[OK] git working tree (skipped with --allow-dirty)")? }
+  else {
+    let status = git.git_working_tree_dirty(policy, ws)
+    let reason = match status {
+      .None => "not a git repository or unable to determine git status (use --allow-dirty to bypass)",
+      .Some(_) => "working tree is dirty (use --allow-dirty to bypass)"
+    }
+    failures = failures + release_item("git working tree is clean", match status { .Some(false) => true, _ => false }, reason)?
+  }
+  match f.get("--tag") {
+    .None => io.println("[OK] tag check (no --tag given)")?,
+    .Some(tag) => match (semver.parse_git_tag(tag), version) {
+      (.None, _) => failures = failures + release_item("tag matches package version", false, "invalid SemVer git tag: ${tag}")?,
+      (.Some(_), .Err(e)) => failures = failures + release_item("tag matches package version", false, e)?,
+      (.Some(t), .Ok(v)) => failures = failures + release_item("tag ${tag} matches package version",
+        semver.compare_version(t, v) == 0 && t.pre == v.pre, "tag ${tag} does not match version ${m.version}")?
+    }
+  }
+  if failures > 0 { return .Err("E_RELEASE_CHECK: release-check failed (${failures} checks failed)") }
+  io.println("release-check passed. Next: git tag v${m.version} && git push origin v${m.version}")
+}
+
+fn rm_rf_count(p: String, dry_run: Bool) -> (Int, Int) / IO = match io.metadata(p) {
+  .Ok(("dir", _)) => {
+    let mut entries = 0
+    let mut freed = 0
+    match io.read_dir(p) {
+      .Ok(xs) => {
+        let mut i = 0
+        while i < xs.len {
+          let (e, b) = rm_rf_count(path.join(p, xs[i]), dry_run)
+          entries = entries + e
+          freed = freed + b
+          i = i + 1
+        }
+      },
+      .Err(_) => unit
+    }
+    if !dry_run { ignore(io.remove_dir(p)) }
+    (entries, freed)
+  },
+  .Ok(("file", sz)) => {
+    if !dry_run { ignore(io.remove_file(p)) }
+    (1, if sz > 0 { sz } else { 0 })
+  },
+  .Ok(_) => {
+    if !dry_run { ignore(io.remove_file(p)) }
+    (1, 0)
+  },
+  .Err(_) => (0, 0)
+}
+
+pub fn cmd_cache(args: List[String]) -> Result[Unit, String] / {IO, Mut} {
+  if args.len == 0 || args[0] != "gc" {
+    return .Err("Usage: tidal cache gc [--max-mb N] [--dry-run] [--include-git] [--build-cache PATH]")
+  }
+  let o = a.parse(args[1..<args.len], ["--dry-run", "--include-git"], ["--max-mb", "--build-cache"], 0)?
+  let f = o.flags
+  let keelc_args = List[String].build { out =>
+    out.push("cache")
+    out.push("gc")
+    if f.contains("--dry-run") { out.push("--dry-run") }
+    match f.get("--max-mb") { .Some(v) => { out.push("--max-mb"); out.push(v) }, .None => unit }
+    match f.get("--build-cache") { .Some(v) => { out.push("--build-cache"); out.push(v) }, .None => unit }
+  }
+  let code = runner.run_keelc_inherit(".", .None, keelc_args)?
+  if code != 0 { return .Err("keelc cache gc exited ${code}") }
+  if f.contains("--include-git") {
+    let dry = f.contains("--dry-run")
+    let git_root = a.report(cache.resolve_cache_root())?
+    let mut files_removed = 0
+    let mut bytes_freed = 0
+    ["tmp", "trees", "s"].for_each(sub => {
+      let dir = path.join(git_root, sub)
+      if git.is_dir(dir) {
+        match io.read_dir(dir) {
+          .Ok(xs) => xs.for_each(name => {
+            let (e, b) = rm_rf_count(path.join(dir, name), dry)
+            files_removed = files_removed + e
+            bytes_freed = bytes_freed + b
+          }),
+          .Err(_) => unit
+        }
+      }
+    })
+    let mode = if dry { "dry-run" } else { "gc" }
+    io.println("git cache ${mode}: files_removed=${files_removed} freed_bytes=${bytes_freed}")?
+  }
+  .Ok(unit)
+}

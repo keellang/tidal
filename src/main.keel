@@ -1,0 +1,14 @@
+package tidal version "0.1.0"
+module main
+
+import module cli.cli_main
+
+fn main(args: List[String]) -> Int / {IO, Mut} {
+  match cli_main.dispatch(args) {
+    .Ok(code) => code,
+    .Err(e) => {
+      ignore(io.eprintln(e))
+      1
+    }
+  }
+}

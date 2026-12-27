@@ -1,0 +1,76 @@
+package tidal version "0.1.0"
+module tidal_test
+
+import package std module test as t
+import module support.json
+import module pkg.manifest
+import module pkg.manifest_edit as edit
+import module pkg.overrides as ov
+import module pkg.resolved_graph as rg
+import module pkg.semver
+import module pkg.workspace as ws
+
+pub fn test_semver_parse_and_match() -> Unit / {} {
+  let v1 = match semver.parse_version("1.4.0") { .Ok(v) => v, .Err(e) => panic(e) }
+  let v2 = match semver.parse_version("1.5.2") { .Ok(v) => v, .Err(e) => panic(e) }
+  let v3 = match semver.parse_version("2.0.0") { .Ok(v) => v, .Err(e) => panic(e) }
+  t.assert(semver.compare_version(v1, v2) < 0, "1.4.0 < 1.5.2")
+  let req = match semver.parse_requirement("^1.4.0") { .Ok(r) => r, .Err(e) => panic(e) }
+  t.assert(semver.matches(req, v1), "^1.4.0 matches 1.4.0")
+  t.assert(semver.matches(req, v2), "^1.4.0 matches 1.5.2")
+  t.assert(!semver.matches(req, v3), "^1.4.0 rejects 2.0.0")
+}
+
+pub fn test_manifest_parse_and_edit() -> Unit / {} {
+  let starter = edit.render_starter_manifest("demo_app", "0.1.0", false, true)
+  let m = match manifest.parse("keel.toml", starter) { .Ok(v) => v, .Err(d) => panic(d.message) }
+  t.assert_eq(m.name, "demo_app")
+  t.assert_eq(m.version, "0.1.0")
+  let updated = match edit.upsert_dep(starter, false, "keel_json", .EditPath("../keel-json")) {
+    .Ok(s) => s, .Err(e) => panic(e)
+  }
+  let m2 = match manifest.parse("keel.toml", updated) { .Ok(v) => v, .Err(d) => panic(d.message) }
+  t.assert(m2.deps.contains("keel_json"), "dep added")
+  let removed = match edit.remove_dep(updated, false, "keel_json") { .Ok(s) => s, .Err(e) => panic(e) }
+  let m3 = match manifest.parse("keel.toml", removed) { .Ok(v) => v, .Err(d) => panic(d.message) }
+  t.assert(!m3.deps.contains("keel_json"), "dep removed")
+}
+
+pub fn test_overrides_roundtrip() -> Unit / {} {
+  let entries = match ov.upsert([], "keel_json", "/tmp/keel-json") { .Ok(xs) => xs, .Err(d) => panic(d.message) }
+  let raw = ov.serialize(entries)
+  let parsed = match ov.parse("overrides.toml", raw) { .Ok(xs) => xs, .Err(d) => panic(d.message) }
+  t.assert_eq(parsed.len, 1)
+  t.assert_eq(parsed[0].ov_name, "keel_json")
+  t.assert_eq(parsed[0].ov_path, "/tmp/keel-json")
+}
+
+pub fn test_resolved_graph_json_schema() -> Unit / {} {
+  let root_pkg = rg.ResolvedPkg(
+    "root:app", "app", "0.1.0", "/ws/app", .ProvRoot,
+    [("std", "builtin:std"), ("dep_a", "git:dep_a")], []
+  )
+  let std_pkg = rg.ResolvedPkg(
+    "builtin:std", "std", "1.4.0", "/keel/std", .ProvBuiltin("std"), [], []
+  )
+  let git_pkg = rg.ResolvedPkg(
+    "git:dep_a", "dep_a", "0.2.0", "/cache/dep_a",
+    .ProvGit("https://example.com/dep_a.git", ".", "0123456789abcdef0123456789abcdef01234567", "abcdef"),
+    [], []
+  )
+  let g = rg.ResolvedGraph("/ws/app", "root:app", [root_pkg, std_pkg, git_pkg])
+  let serialized = rg.to_json(g)
+  let doc = match json.parse(serialized) { .Ok(v) => v, .Err(e) => panic(e) }
+  t.assert_eq(json.obj_str(doc, "schema"), .Some("keel.resolved_graph.v1"))
+  t.assert_eq(json.obj_str(doc, "workspace_root"), .Some("/ws/app"))
+  t.assert_eq(json.obj_str(doc, "root_id"), .Some("root:app"))
+  match json.obj_get(doc, "packages") {
+    .Some(.Arr(xs)) => t.assert_eq(xs.len, 3),
+    _ => panic("expected packages array")
+  }
+}
+
+pub fn test_sanitize_pkg_ident() -> Unit / {} {
+  t.assert_eq(ws.sanitize_pkg_ident("my-app"), "my_app")
+  t.assert_eq(ws.sanitize_pkg_ident("123pkg"), "_123pkg")
+}

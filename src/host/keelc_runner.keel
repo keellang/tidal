@@ -1,0 +1,131 @@
+package tidal version "0.1.0"
+module host.keelc_runner
+
+import package std module path
+import module support.blake256
+import module support.diag
+import module pkg.resolved_graph as rg
+import module pkg.text
+import module host.git_transport as git
+import module host.pkg_cache as cache
+
+const inherit_stdio_key: String = "KEEL_HOST_INHERIT_STDIO"
+
+fn suffix() -> String / IO = if io.platform().0 == "windows" { ".exe" } else { "" }
+
+fn is_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(target) => match io.metadata(target) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+fn path_dirs() -> List[String] / IO {
+  let sep = if io.platform().0 == "windows" { 59 } else { 58 }
+  let dirs = git.env_value("PATH")
+  List[String].build { out =>
+    text.split(dirs, sep).for_each(d => if d != "" { out.push(d) })
+  }
+}
+
+pub fn find_keelc() -> Result[String, String] / IO {
+  let explicit = git.trim(git.env_value("KEELC"))
+  if explicit != "" {
+    if is_file(explicit) { return .Ok(explicit) }
+    return .Err("KEELC points to a non-existent file: ${explicit}")
+  }
+  let name = "keelc${suffix()}"
+  match io.executable_path() {
+    .Ok(exe) => {
+      let beside = path.join(path.dirname(exe), name)
+      if is_file(beside) { return .Ok(beside) }
+    },
+    _ => unit
+  }
+  let dirs = path_dirs()
+  let mut i = 0
+  while i < dirs.len {
+    let cand = path.join(dirs[i], name)
+    if is_file(cand) { return .Ok(cand) }
+    i = i + 1
+  }
+  .Err("keelc compiler not found (set KEELC or place keelc on PATH)")
+}
+
+fn write_temp_resolved_graph(ws: String, g: rg.ResolvedGraph) -> Result[String, String] / IO {
+  let dir = path.join(ws, ".keel")
+  match cache.mkdir_p(dir) {
+    .Ok(_) => unit,
+    .Err(d) => return .Err(diag.format_diag(d))
+  }
+  let payload = rg.to_json(g).bytes()
+  let mut attempt = 0
+  while attempt < 16 {
+    let t = io.monotonic_ns()
+    let pid = io.pid()
+    let h = blake256.hash_string("tidal-rg-v1:${pid}:${t}:${attempt}")
+    let hb = h.bytes()
+    let short_h = if hb.len >= 24 { text.decode(hb[0..<24]) } else { h }
+    let file = path.join(dir, "resolved-graph.${short_h}.json")
+    match io.create_file_excl(file, payload) {
+      .Ok(_) => return .Ok(file),
+      .Err("exists") => { attempt = attempt + 1 },
+      .Err(e) => return .Err("failed to write temp resolved graph ${file}: ${e}")
+    }
+  }
+  .Err("failed to allocate unique temp resolved graph under ${dir}")
+}
+
+pub fn run_keelc_inherit(
+  ws: String,
+  resolved: Option[rg.ResolvedGraph],
+  args: List[String]
+) -> Result[Int, String] / IO {
+  let keelc = find_keelc()?
+  match resolved {
+    .None => {
+      let env: List[(String, Option[String])] = [
+        (inherit_stdio_key, .Some("1")),
+        ("KEELC_RESOLVED_GRAPH", .None)
+      ]
+      match io.run_with(keelc, args, b"", env, .None, 0) {
+        .Ok((code, _, _)) => .Ok(code),
+        .Err(e) => .Err("failed to execute keelc: ${e}")
+      }
+    },
+    .Some(g) => {
+      let tmp = write_temp_resolved_graph(ws, g)?
+      defer { ignore(io.remove_file(tmp)) }
+      let env: List[(String, Option[String])] = [
+        (inherit_stdio_key, .Some("1")),
+        ("KEELC_RESOLVED_GRAPH", .Some(tmp))
+      ]
+      match io.run_with(keelc, args, b"", env, .None, 0) {
+        .Ok((code, _, _)) => .Ok(code),
+        .Err(e) => .Err("failed to execute keelc: ${e}")
+      }
+    }
+  }
+}
+
+pub fn run_keelc_capture(
+  ws: String,
+  resolved: Option[rg.ResolvedGraph],
+  args: List[String]
+) -> Result[(Int, Bytes, Bytes), String] / IO {
+  let keelc = find_keelc()?
+  match resolved {
+    .None => {
+      let env: List[(String, Option[String])] = [("KEELC_RESOLVED_GRAPH", .None)]
+      io.run_with(keelc, args, b"", env, .None, 0)
+    },
+    .Some(g) => {
+      let tmp = write_temp_resolved_graph(ws, g)?
+      defer { ignore(io.remove_file(tmp)) }
+      let env: List[(String, Option[String])] = [("KEELC_RESOLVED_GRAPH", .Some(tmp))]
+      io.run_with(keelc, args, b"", env, .None, 0)
+    }
+  }
+}

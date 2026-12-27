@@ -1,0 +1,72 @@
+package tidal version "0.1.0"
+module pkg.workspace
+
+import package std module path
+import module support.diag
+import module pkg.manifest
+import module pkg.paths
+import module pkg.text
+
+pub record Targets(has_lib: Bool, has_bin: Bool, lib_file: String, entry_file: String)
+
+pub fn canonical_path(p: String) -> Result[String, diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  .Ok(paths.canonical(paths.resolve(cwd, p)))
+}
+
+pub fn is_regular_file(p: String) -> Bool / IO = match io.metadata(p) {
+  .Ok(("file", _)) => true,
+  .Ok(("symlink", _)) => match io.realpath(p) {
+    .Ok(t) => match io.metadata(t) { .Ok(("file", _)) => true, _ => false },
+    .Err(_) => false
+  },
+  _ => false
+}
+
+pub fn discover_workspace(start: String) -> Result[Option[String], diag.Diag] / IO {
+  let cwd = paths.working_dir()?
+  let resolved = paths.resolve(cwd, start)
+  let mut dir = if is_regular_file(resolved) { paths.parent(resolved) } else { resolved }
+  let mut steps = 0
+  while steps < 256 {
+    let cand = path.join(dir, "keel.toml")
+    if is_regular_file(cand) { return .Ok(.Some(cand)) }
+    let next = paths.parent(dir)
+    if next == dir { return .Ok(.None) }
+    dir = next
+    steps = steps + 1
+  }
+  .Ok(.None)
+}
+
+pub fn sanitize_pkg_ident(raw: String) -> String / {} {
+  let b = raw.bytes()
+  if b.len == 0 { return "_" }
+  let out = Bytes.build { buf =>
+    let mut i = 0
+    while i < b.len {
+      let c = b[i]
+      let ok = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95
+      buf.push_byte(if ok { c } else { 95 })
+      i = i + 1
+    }
+  }
+  let s = text.decode(out)
+  let sb = s.bytes()
+  if sb.len > 0 && sb[0] >= 48 && sb[0] <= 57 { "_".concat(s) } else { s }
+}
+
+pub fn detect_targets(root: String, info: manifest.Manifest) -> Result[Targets, diag.Diag] / IO {
+  let src = paths.resolve(root, info.src_dir)
+  let lib_file = path.join(src, info.lib.join("/").concat(".keel"))
+  let entry_file = path.join(src, info.entry.join("/").concat(".keel"))
+  let has_lib = is_regular_file(lib_file)
+  let has_bin = is_regular_file(entry_file)
+  if info.has_explicit_lib && !has_lib {
+    return .Err(diag.Diag("E_NO_ENTRY", "explicit lib module is missing: ${lib_file}", []))
+  }
+  if info.has_explicit_entry && !has_bin {
+    return .Err(diag.Diag("E_NO_ENTRY", "explicit entry module is missing: ${entry_file}", []))
+  }
+  .Ok(Targets(has_lib, has_bin, lib_file, entry_file))
+}

@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            exe: tidal
+            keelc_exe: keelc
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            exe: tidal
+            keelc_exe: keelc
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            exe: tidal.exe
+            keelc_exe: keelc.exe
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang python3 git ca-certificates
+      - name: Bootstrap keelc
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/keellang/keel /tmp/keel-src
+          python3 /tmp/keel-src/bootstrap/bootstrap.py --require-no-ocaml --out "/tmp/keel-bin/${{ matrix.keelc_exe }}"
+      - name: Build & test tidal
+        shell: bash
+        env:
+          KEEL_STD_DIR: /tmp/keel-src/std
+          KEEL_RUNTIME_DIR: /tmp/keel-src/runtime/native
+        run: |
+          set -euo pipefail
+          "/tmp/keel-bin/${{ matrix.keelc_exe }}" test -p .
+          "/tmp/keel-bin/${{ matrix.keelc_exe }}" build --release -p . -o "target/release/${{ matrix.exe }}"
+          python3 scripts/test_tidal.py \
+            --tidal "target/release/${{ matrix.exe }}" \
+            --keelc "/tmp/keel-bin/${{ matrix.keelc_exe }}" \
+            --std-dir /tmp/keel-src/std \
+            --runtime-dir /tmp/keel-src/runtime/native
+      - name: Package archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+          EXE: ${{ matrix.exe }}
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${RAW_TAG#v}"
+          STAGE="dist/tidal-${VERSION}-${TARGET}"
+          mkdir -p "$STAGE/bin" dist/out
+          cp "target/release/${EXE}" "$STAGE/bin/${EXE}"
+          cp LICENSE README.md "$STAGE/"
+          if [ "$ARCHIVE" = "zip" ]; then
+            python3 -c "import pathlib, zipfile; s=pathlib.Path('$STAGE'); zf=zipfile.ZipFile('dist/out/tidal-${VERSION}-${TARGET}.zip','w',zipfile.ZIP_DEFLATED); [zf.write(p, p.relative_to(s.parent).as_posix()) for p in sorted(s.rglob('*')) if p.is_file()]; zf.close()"
+          else
+            tar -czf "dist/out/tidal-${VERSION}-${TARGET}.tar.gz" -C dist "tidal-${VERSION}-${TARGET}"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/out/*

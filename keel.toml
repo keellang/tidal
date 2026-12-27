@@ -1,0 +1,9 @@
+[package]
+name = "tidal"
+version = "0.1.0"
+entry = "main"
+lib = "lib"
+src_dir = "src"
+
+[dependencies]
+std = { builtin = "std" }
